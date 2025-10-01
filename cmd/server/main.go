@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"log-monitoring/internal/api/handler"
 	"log-monitoring/internal/app"
 	"log-monitoring/internal/infrastructure/database"
+	"log-monitoring/internal/infrastructure/kafka"
 	"log-monitoring/internal/infrastructure/repository"
 	"log-monitoring/pkg/config"
 )
@@ -36,42 +36,50 @@ func main() {
 	}
 	defer dbPool.Close()
 
-	// Repositories
+	// Initialize Repositories
 	userRepo := repository.NewPostgresUserRepository(dbPool)
 
-	// Services (Use Cases)
-	authService := app.NewAuthService(userRepo, cfg.JWTSecret)
+	// Initialize Kafka Producer
+	ingestionProducer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogsTopic)
+	defer ingestionProducer.Close()
 
-	// Handlers
+	// Initialize Services (Use Cases)
+	authService := app.NewAuthService(userRepo, cfg.JWTSecret)
+	ingestionService := app.NewIngestionService(ingestionProducer)
+
+	// Initialize Handlers
 	authHandler := handler.NewAuthHandler(authService)
 	webHandler := handler.NewWebHandler()
+	ingestHandler := handler.NewIngestHandler(ingestionService)
 
-	// Router
-	router := api.NewRouter(authHandler, webHandler, cfg.JWTSecret)
+	// Initialize Router
+	router := api.NewRouter(authHandler, webHandler, ingestHandler, cfg.JWTSecret)
 
+	// Start HTTP Server
 	srv := &http.Server{
 		Addr:    ":" + cfg.ServerPort,
 		Handler: router,
 	}
 
 	go func() {
-		slog.Info(fmt.Sprintf("Server starting on port %s", cfg.ServerPort))
+		slog.Info("server starting", "port", cfg.ServerPort)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("server failed to start", "error", err)
 			stop()
 		}
 	}()
 
+	// Graceful Shutdown
 	<-ctx.Done()
+	slog.Info("shutting down server gracefully")
 
-	slog.Info("Shutting down server gracefully...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("server shutdown failed", "error", err)
 	} else {
-		slog.Info("Server stopped")
+		slog.Info("server shutdown complete")
 	}
 }
 
