@@ -1,0 +1,8 @@
+DROP TABLE IF EXISTS "alert_rules";
+DROP TABLE IF EXISTS "s3_chunks";
+DROP TABLE IF EXISTS "logs";
+DROP TABLE IF EXISTS "users";
+DROP TABLE IF EXISTS "tenants";
+
+DROP TYPE IF EXISTS "user_role";
+
