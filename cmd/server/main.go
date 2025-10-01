@@ -15,82 +15,96 @@ import (
 	"log-monitoring/internal/app"
 	"log-monitoring/internal/infrastructure/database"
 	"log-monitoring/internal/infrastructure/kafka"
+	"log-monitoring/internal/infrastructure/redis"
 	"log-monitoring/internal/infrastructure/repository"
 	"log-monitoring/internal/infrastructure/s3"
 	"log-monitoring/pkg/config"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Load config
+	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
-		slog.Error("failed to load config", "error", err)
+		slog.Error("Failed to load configuration", "error", err)
 		os.Exit(1)
 	}
 
-	// Init DB
+	// Initialize database
 	dbPool, err := database.NewDBPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		slog.Error("failed to connect to database", "error", err)
+		slog.Error("Failed to connect to database", "error", err)
 		os.Exit(1)
 	}
 	defer dbPool.Close()
 
-	// Init S3 Client
-	s3Client, err := s3.NewClient(ctx, "log-monitoring-cold-storage") // Bucket name from config in a real app
+	// Initialize Redis
+	redisClient, err := redis.NewClient(ctx, cfg.RedisURL)
 	if err != nil {
-		slog.Error("failed to create s3 client", "error", err)
+		slog.Error("Failed to connect to Redis", "error", err)
+		os.Exit(1)
+	}
+	defer redisClient.Close()
+
+	// Initialize S3 client
+	s3Client, err := s3.NewClient(ctx, "log-monitoring-cold-storage") // TODO: Get bucket from config
+	if err != nil {
+		slog.Error("Failed to create S3 client", "error", err)
 		os.Exit(1)
 	}
 
-	// Init Repositories
+	// Initialize repositories
 	userRepo := repository.NewPostgresUserRepository(dbPool)
 	logRepo := repository.NewPostgresLogRepository(dbPool)
 	s3ChunkRepo := repository.NewPostgresS3ChunkRepository(dbPool)
 
-	// Init Kafka Producer
-	producer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogsTopic)
-	defer producer.Close()
+	// Initialize infrastructure services
+	kafkaProducer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogsTopic)
+	defer kafkaProducer.Close()
+	tailingBroker := redis.NewTailingBroker(redisClient)
 
-	// Init Services (Use Cases)
+	// Initialize application services (use cases)
 	authService := app.NewAuthService(userRepo, cfg.JWTSecret)
-	ingestionService := app.NewIngestionService(producer)
+	ingestionService := app.NewIngestionService(kafkaProducer, tailingBroker)
 	searchService := app.NewSearchService(logRepo, s3ChunkRepo, s3Client)
+	tailService := app.NewTailService(tailingBroker)
 
-	// Init Handlers
+	// Initialize HTTP handlers
 	authHandler := handler.NewAuthHandler(authService)
 	webHandler := handler.NewWebHandler()
 	ingestHandler := handler.NewIngestHandler(ingestionService)
 	searchHandler := handler.NewSearchHandler(searchService)
+	tailHandler := handler.NewTailHandler(tailService)
 
-	// Init Router
-	router := api.NewRouter(authHandler, webHandler, ingestHandler, searchHandler, cfg.JWTSecret)
+	// Create router
+	router := api.NewRouter(authHandler, webHandler, ingestHandler, searchHandler, tailHandler, cfg.JWTSecret)
 
-	// Start Server
+	// Start server
 	srv := &http.Server{
 		Addr:    ":" + cfg.ServerPort,
 		Handler: router,
 	}
 
 	go func() {
-		slog.Info("starting server", "port", cfg.ServerPort)
+		slog.Info("Starting server", "port", cfg.ServerPort)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("server error", "error", err)
+			slog.Error("Server failed", "error", err)
 			os.Exit(1)
 		}
 	}()
 
-	// Graceful Shutdown
+	// Wait for interrupt signal
 	<-ctx.Done()
-	slog.Info("shutting down server gracefully")
+	stop()
+	slog.Info("Shutting down server gracefully")
 
+	// Shutdown server with a timeout
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		slog.Error("server shutdown failed", "error", err)
+		slog.Error("Server shutdown failed", "error", err)
 	}
 }

@@ -2,8 +2,9 @@ package app
 
 import (
 	"context"
-	"log-monitoring/internal/domain"
 	"time"
+
+	"log-monitoring/internal/domain"
 
 	"github.com/google/uuid"
 )
@@ -13,7 +14,32 @@ type AuthUseCase interface {
 	Login(ctx context.Context, email, password string) (string, error)
 }
 
-// IngestRequest represents a single log entry for ingestion.
+// IngestionUseCase defines the contract for log ingestion operations.
+type IngestionUseCase interface {
+	IngestBatch(ctx context.Context, tenantID uuid.UUID, logs []IngestRequest) (accepted int, rejected int, err error)
+}
+
+// SearchUseCase defines the contract for searching logs.
+type SearchUseCase interface {
+	Search(ctx context.Context, params SearchParams) (*SearchResult, error)
+}
+
+// TailUseCase defines the contract for real-time log tailing.
+type TailUseCase interface {
+	Tail(ctx context.Context, tenantID uuid.UUID, filters map[string]string) (<-chan *domain.Log, error)
+}
+
+// TailingPublisher defines the contract for publishing logs to a real-time channel.
+type TailingPublisher interface {
+	Publish(ctx context.Context, tenantID uuid.UUID, log *domain.Log) error
+}
+
+// TailingSubscriber defines the contract for subscribing to a real-time log channel.
+type TailingSubscriber interface {
+	Subscribe(ctx context.Context, tenantID uuid.UUID) (<-chan *domain.Log, error)
+}
+
+// IngestRequest represents a single log entry submitted for ingestion.
 type IngestRequest struct {
 	Timestamp time.Time              `json:"timestamp"`
 	Severity  string                 `json:"severity"`
@@ -21,12 +47,7 @@ type IngestRequest struct {
 	Fields    map[string]interface{} `json:"fields"`
 }
 
-// IngestionUseCase defines the contract for log ingestion operations.
-type IngestionUseCase interface {
-	IngestBatch(ctx context.Context, tenantID uuid.UUID, logs []IngestRequest) (accepted int, rejected int, err error)
-}
-
-// SearchParams defines the parameters for a log search query.
+// SearchParams defines the parameters required for a log search query.
 type SearchParams struct {
 	TenantID uuid.UUID
 	Query    string
@@ -38,12 +59,7 @@ type SearchParams struct {
 
 // SearchResult holds the results of a log search query.
 type SearchResult struct {
-	Logs       []*domain.Log `json:"logs"`
-	NextCursor string        `json:"next_cursor,omitempty"`
-}
-
-// SearchUseCase defines the contract for searching logs.
-type SearchUseCase interface {
-	Search(ctx context.Context, params SearchParams) (*SearchResult, error)
+	Logs       []*domain.Log `json:"Logs"`
+	NextCursor string        `json:"NextCursor,omitempty"`
 }
 

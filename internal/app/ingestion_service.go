@@ -3,63 +3,65 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+
+	"log-monitoring/internal/domain"
 
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
-	"log-monitoring/internal/domain"
 )
 
+// IngestionProducer defines the contract for publishing Kafka messages.
 type IngestionProducer interface {
 	Publish(ctx context.Context, messages ...kafka.Message) error
 }
 
 type ingestionService struct {
-	producer IngestionProducer
+	producer      IngestionProducer
+	tailPublisher TailingPublisher
 }
 
-func NewIngestionService(producer IngestionProducer) IngestionUseCase {
+// NewIngestionService creates a new ingestion service.
+func NewIngestionService(producer IngestionProducer, tailPublisher TailingPublisher) IngestionUseCase {
 	return &ingestionService{
-		producer: producer,
+		producer:      producer,
+		tailPublisher: tailPublisher,
 	}
 }
 
+// IngestBatch processes a batch of logs, validates them, and publishes them to Kafka.
 func (s *ingestionService) IngestBatch(ctx context.Context, tenantID uuid.UUID, logs []IngestRequest) (int, int, error) {
-	if len(logs) == 0 {
-		return 0, 0, nil
-	}
-
+	var acceptedCount, rejectedCount int
 	kafkaMessages := make([]kafka.Message, 0, len(logs))
-	acceptedCount := 0
-	rejectedCount := 0
+	acceptedLogs := make([]*domain.Log, 0, len(logs))
 
-	for _, reqLog := range logs {
-		// Basic validation
-		if reqLog.Message == "" || reqLog.Timestamp.IsZero() {
+	for _, req := range logs {
+		if req.Message == "" || req.Timestamp.IsZero() {
 			rejectedCount++
 			continue
 		}
 
-		fieldsJSON, err := json.Marshal(reqLog.Fields)
+		fieldsJSON, err := json.Marshal(req.Fields)
 		if err != nil {
-			// This should ideally not happen if fields is a valid map
-			slog.WarnContext(ctx, "Failed to marshal log fields", "error", err, "tenant_id", tenantID.String())
+			slog.Warn("Failed to marshal log fields", "error", err, "tenant_id", tenantID.String())
 			rejectedCount++
 			continue
 		}
 
-		logEntry := domain.Log{
+		logEntry := &domain.Log{
 			ID:        uuid.New(),
 			TenantID:  tenantID,
-			Timestamp: reqLog.Timestamp,
-			Severity:  reqLog.Severity,
-			Message:   reqLog.Message,
+			Timestamp: req.Timestamp,
+			Severity:  req.Severity,
+			Message:   req.Message,
 			Fields:    fieldsJSON,
 		}
 
 		logBytes, err := json.Marshal(logEntry)
 		if err != nil {
-			slog.ErrorContext(ctx, "Failed to marshal log entry for Kafka", "error", err, "log_id", logEntry.ID.String())
+			slog.Warn("Failed to marshal log entry for Kafka", "error", err, "tenant_id", tenantID.String())
 			rejectedCount++
 			continue
 		}
@@ -68,15 +70,25 @@ func (s *ingestionService) IngestBatch(ctx context.Context, tenantID uuid.UUID, 
 			Key:   []byte(tenantID.String()),
 			Value: logBytes,
 		})
+		acceptedLogs = append(acceptedLogs, logEntry)
 		acceptedCount++
 	}
 
-	if len(kafkaMessages) > 0 {
-		err := s.producer.Publish(ctx, kafkaMessages...)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to publish messages to Kafka", "error", err)
-			// If publishing fails, all accepted messages are now effectively rejected.
-			return 0, acceptedCount + rejectedCount, err
+	if len(kafkaMessages) == 0 {
+		return acceptedCount, rejectedCount, nil
+	}
+
+	if err := s.producer.Publish(ctx, kafkaMessages...); err != nil {
+		return 0, len(logs), fmt.Errorf("failed to publish messages to kafka: %w", err)
+	}
+
+	// Publish to tailing service after successful Kafka publish
+	if s.tailPublisher != nil {
+		for _, logEntry := range acceptedLogs {
+			if err := s.tailPublisher.Publish(ctx, tenantID, logEntry); err != nil {
+				// Log the error but don't fail the whole batch, as tailing is secondary
+				slog.Warn("Failed to publish log to tailing service", "error", err, "log_id", logEntry.ID.String())
+			}
 		}
 	}
 
