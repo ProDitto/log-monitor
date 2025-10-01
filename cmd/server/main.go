@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
-	"log"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,67 +20,58 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// Handle graceful shutdown
-	go func() {
-		sigchan := make(chan os.Signal, 1)
-		signal.Notify(sigchan, syscall.SIGINT, syscall.SIGTERM)
-		<-sigchan
-		log.Println("Shutting down server...")
-		cancel()
-	}()
-
-	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
 	}
 
-	// Initialize database connection
 	dbPool, err := database.NewDBPool(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		slog.Error("failed to connect to database", "error", err)
+		os.Exit(1)
 	}
 	defer dbPool.Close()
 
-	// Initialize repositories
+	// Repositories
 	userRepo := repository.NewPostgresUserRepository(dbPool)
-	// tenantRepo := repository.NewPostgresTenantRepository(dbPool) // Not used in this step
 
-	// Initialize services (use cases)
+	// Services (Use Cases)
 	authService := app.NewAuthService(userRepo, cfg.JWTSecret)
 
-	// Initialize handlers
+	// Handlers
 	authHandler := handler.NewAuthHandler(authService)
+	webHandler := handler.NewWebHandler()
 
-	// Initialize router
-	router := api.NewRouter(authHandler)
+	// Router
+	router := api.NewRouter(authHandler, webHandler, cfg.JWTSecret)
 
-	// Configure and start HTTP server
-	server := &http.Server{
+	srv := &http.Server{
 		Addr:    ":" + cfg.ServerPort,
 		Handler: router,
 	}
 
 	go func() {
-		log.Printf("Server starting on port %s", cfg.ServerPort)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Could not listen on %s: %v\n", cfg.ServerPort, err)
+		slog.Info(fmt.Sprintf("Server starting on port %s", cfg.ServerPort))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server failed to start", "error", err)
+			stop()
 		}
 	}()
 
-	// Wait for shutdown signal
 	<-ctx.Done()
 
-	// Shutdown the server gracefully
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
+	slog.Info("Shutting down server gracefully...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Fatalf("Server shutdown failed: %v", err)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("server shutdown failed", "error", err)
+	} else {
+		slog.Info("Server stopped")
 	}
-	log.Println("Server gracefully stopped")
 }
 
