@@ -7,29 +7,32 @@ import (
 	"encoding/json"
 	"log-monitoring/internal/domain"
 	"log-monitoring/internal/infrastructure/s3"
-	"log/slog"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"go.opentelemetry.io/otel"
 )
 
 type searchService struct {
-	logRepo   domain.LogRepository
+	logRepo     domain.LogRepository
 	s3ChunkRepo domain.S3ChunkRepository
-	s3Client  *s3.Client
+	s3Client    *s3.Client
 }
 
 func NewSearchService(logRepo domain.LogRepository, s3ChunkRepo domain.S3ChunkRepository, s3Client *s3.Client) SearchUseCase {
 	return &searchService{
-		logRepo:   logRepo,
+		logRepo:     logRepo,
 		s3ChunkRepo: s3ChunkRepo,
-		s3Client:  s3Client,
+		s3Client:    s3Client,
 	}
 }
 
 func (s *searchService) Search(ctx context.Context, params SearchParams) (*SearchResult, error) {
+	_, span := otel.Tracer("search-service").Start(ctx, "Search")
+	defer span.End()
+
 	var wg sync.WaitGroup
 	hotLogsChan := make(chan []*domain.Log, 1)
 	coldLogsChan := make(chan []*domain.Log, 1)
@@ -39,8 +42,7 @@ func (s *searchService) Search(ctx context.Context, params SearchParams) (*Searc
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// For simplicity, we ignore cursor for hot storage and paginate the final merged result
-		logs, _, err := s.logRepo.Search(ctx, params.TenantID, params.Query, params.Start, params.End, 1000, "") // Fetch a larger batch from hot
+		logs, _, err := s.logRepo.Search(ctx, params.TenantID, params.Query, params.Start, params.End, params.Limit, params.Cursor)
 		if err != nil {
 			errChan <- err
 			return
@@ -52,12 +54,17 @@ func (s *searchService) Search(ctx context.Context, params SearchParams) (*Searc
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		logs, err := s.searchColdStorage(ctx, params)
-		if err != nil {
-			errChan <- err
-			return
+		// Only search cold if S3 is configured
+		if s.s3Client != nil && s.s3ChunkRepo != nil {
+			logs, err := s.searchColdStorage(ctx, params)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			coldLogsChan <- logs
+		} else {
+			coldLogsChan <- []*domain.Log{}
 		}
-		coldLogsChan <- logs
 	}()
 
 	wg.Wait()
@@ -66,9 +73,7 @@ func (s *searchService) Search(ctx context.Context, params SearchParams) (*Searc
 	close(errChan)
 
 	for err := range errChan {
-		if err != nil {
-			return nil, err
-		}
+		return nil, err // Return on first error
 	}
 
 	hotLogs := <-hotLogsChan
@@ -82,32 +87,25 @@ func (s *searchService) Search(ctx context.Context, params SearchParams) (*Searc
 	})
 
 	// Apply limit
-	end := params.Limit
-	if len(allLogs) < params.Limit {
-		end = len(allLogs)
+	if len(allLogs) > params.Limit {
+		allLogs = allLogs[:params.Limit]
 	}
 
-	// Simple pagination for merged results (no cursor for now)
-	resultLogs := allLogs[:end]
-
-	return &SearchResult{
-		Logs:       resultLogs,
-		NextCursor: "", // TODO: Implement cursor for merged results
-	}, nil
+	return &SearchResult{Logs: allLogs}, nil
 }
 
 func (s *searchService) searchColdStorage(ctx context.Context, params SearchParams) ([]*domain.Log, error) {
+	_, span := otel.Tracer("search-service").Start(ctx, "searchColdStorage")
+	defer span.End()
+
 	chunks, err := s.s3ChunkRepo.FindChunksByTimeRange(ctx, params.TenantID, params.Start, params.End)
 	if err != nil {
 		return nil, err
 	}
 
 	var wg sync.WaitGroup
-	logsChan := make(chan *domain.Log, 1000) // Buffered channel
-	errChan := make(chan error, len(chunks))
-
-	zstdReader, _ := zstd.NewReader(nil)
-	defer zstdReader.Close()
+	var mu sync.Mutex
+	var matchingLogs []*domain.Log
 
 	for _, chunk := range chunks {
 		wg.Add(1)
@@ -115,47 +113,33 @@ func (s *searchService) searchColdStorage(ctx context.Context, params SearchPara
 			defer wg.Done()
 			compressedData, err := s.s3Client.Download(ctx, c.S3Key)
 			if err != nil {
-				errChan <- err
+				// Log error but continue
 				return
 			}
 
-			decompressedData, err := zstdReader.DecodeAll(compressedData, nil)
+			reader, err := zstd.NewReader(bytes.NewReader(compressedData))
 			if err != nil {
-				errChan <- err
 				return
 			}
+			defer reader.Close()
 
-			scanner := bufio.NewScanner(bytes.NewReader(decompressedData))
+			scanner := bufio.NewScanner(reader)
 			for scanner.Scan() {
-				line := scanner.Bytes()
 				var log domain.Log
-				if err := json.Unmarshal(line, &log); err != nil {
-					slog.Warn("Failed to unmarshal log from S3", "error", err, "s3_key", c.S3Key)
-					continue
-				}
-
-				if log.Timestamp.After(params.Start) && log.Timestamp.Before(params.End) && strings.Contains(log.Message, params.Query) {
-					logsChan <- &log
+				if err := json.Unmarshal(scanner.Bytes(), &log); err == nil {
+					if log.Timestamp.After(params.Start) && log.Timestamp.Before(params.End) {
+						if params.Query == "" || strings.Contains(strings.ToLower(log.Message), strings.ToLower(params.Query)) {
+							mu.Lock()
+							matchingLogs = append(matchingLogs, &log)
+							mu.Unlock()
+						}
+					}
 				}
 			}
 		}(chunk)
 	}
 
 	wg.Wait()
-	close(logsChan)
-	close(errChan)
-
-	for err := range errChan {
-		if err != nil {
-			return nil, err // Return first error
-		}
-	}
-
-	var logs []*domain.Log
-	for log := range logsChan {
-		logs = append(logs, log)
-	}
-
-	return logs, nil
+	return matchingLogs, nil
 }
 

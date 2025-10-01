@@ -1,25 +1,30 @@
 package util
 
 import (
-	"fmt"
+	"log-monitoring/internal/domain"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
 
+// Claims defines the custom claims for the JWT.
 type Claims struct {
-	UserID   uuid.UUID `json:"user_id"`
-	TenantID uuid.UUID `json:"tenant_id"`
+	UserID   uuid.UUID        `json:"user_id"`
+	TenantID uuid.UUID        `json:"tenant_id"`
+	Role     domain.UserRole  `json:"role"`
 	jwt.RegisteredClaims
 }
 
-func GenerateToken(userID, tenantID uuid.UUID, secretKey string, expiry time.Duration) (string, error) {
+// GenerateToken creates a new JWT for a given user.
+func GenerateToken(userID, tenantID uuid.UUID, role domain.UserRole, secretKey string, expiry time.Duration) (string, error) {
+	expirationTime := time.Now().Add(expiry)
 	claims := &Claims{
 		UserID:   userID,
 		TenantID: tenantID,
+		Role:     role,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -28,11 +33,10 @@ func GenerateToken(userID, tenantID uuid.UUID, secretKey string, expiry time.Dur
 	return token.SignedString([]byte(secretKey))
 }
 
+// ValidateToken parses and validates a JWT string.
 func ValidateToken(tokenString, secretKey string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
+	claims := &Claims{}
+	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
 		return []byte(secretKey), nil
 	})
 
@@ -40,10 +44,9 @@ func ValidateToken(tokenString, secretKey string) (*Claims, error) {
 		return nil, err
 	}
 
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
+	if !token.Valid {
+		return nil, jwt.ErrSignatureInvalid
 	}
 
-	return nil, fmt.Errorf("invalid token")
+	return claims, nil
 }
-

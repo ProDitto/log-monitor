@@ -3,11 +3,12 @@ package app
 import (
 	"context"
 	"errors"
-	"time"
-
 	"log-monitoring/internal/domain"
 	"log-monitoring/pkg/util"
+	"time"
 )
+
+var ErrInvalidCredentials = errors.New("invalid credentials")
 
 type authService struct {
 	userRepo  domain.UserRepository
@@ -19,23 +20,26 @@ func NewAuthService(userRepo domain.UserRepository, jwtSecret string) AuthUseCas
 	return &authService{
 		userRepo:  userRepo,
 		jwtSecret: jwtSecret,
-		jwtExpiry: time.Hour * 24, // 24-hour token expiry
+		jwtExpiry: 24 * time.Hour,
 	}
 }
 
 func (s *authService) Login(ctx context.Context, email, password string) (string, error) {
 	user, err := s.userRepo.FindByEmail(ctx, email)
 	if err != nil {
-		return "", errors.New("invalid credentials")
+		if errors.Is(err, domain.ErrNotFound) {
+			return "", ErrInvalidCredentials
+		}
+		return "", err
 	}
 
 	if !util.CheckPasswordHash(password, user.PasswordHash) {
-		return "", errors.New("invalid credentials")
+		return "", ErrInvalidCredentials
 	}
 
-	token, err := util.GenerateToken(user.ID, user.TenantID, s.jwtSecret, s.jwtExpiry)
+	token, err := util.GenerateToken(user.ID, user.TenantID, user.Role, s.jwtSecret, s.jwtExpiry)
 	if err != nil {
-		return "", errors.New("failed to generate token")
+		return "", err
 	}
 
 	return token, nil

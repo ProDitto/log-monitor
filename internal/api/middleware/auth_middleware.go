@@ -2,35 +2,29 @@ package middleware
 
 import (
 	"context"
+	"log-monitoring/internal/domain"
+	"log-monitoring/pkg/util"
 	"net/http"
 	"strings"
-
-	"log-monitoring/pkg/util"
-
-	"github.com/google/uuid"
 )
 
 type contextKey string
 
 const (
-	TenantIDKey contextKey = "tenantID"
-	UserIDKey   contextKey = "userID"
+	TenantIDKey contextKey = "tenant_id"
+	UserIDKey   contextKey = "user_id"
+	UserRoleKey contextKey = "user_role"
 )
 
-// AuthMiddleware creates a middleware to handle JWT authentication.
-// It checks for a token in the "Authorization" header or "auth_token" query parameter.
 func AuthMiddleware(jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 1. Check Authorization header
-			authHeader := r.Header.Get("Authorization")
-			tokenString := ""
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-			}
-
-			// 2. If not in header, check query parameter (for SSE/EventSource)
-			if tokenString == "" {
+			// Try to get token from Authorization header
+			tokenString := r.Header.Get("Authorization")
+			if strings.HasPrefix(tokenString, "Bearer ") {
+				tokenString = strings.TrimPrefix(tokenString, "Bearer ")
+			} else {
+				// Fallback for SSE: get token from query param
 				tokenString = r.URL.Query().Get("auth_token")
 			}
 
@@ -45,9 +39,9 @@ func AuthMiddleware(jwtSecret string) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Store tenant and user IDs in context
 			ctx := context.WithValue(r.Context(), TenantIDKey, claims.TenantID)
 			ctx = context.WithValue(ctx, UserIDKey, claims.UserID)
+			ctx = context.WithValue(ctx, UserRoleKey, claims.Role)
 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
