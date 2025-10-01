@@ -16,6 +16,7 @@ import (
 	"log-monitoring/internal/infrastructure/database"
 	"log-monitoring/internal/infrastructure/kafka"
 	"log-monitoring/internal/infrastructure/repository"
+	"log-monitoring/internal/infrastructure/s3"
 	"log-monitoring/pkg/config"
 )
 
@@ -23,12 +24,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Load config
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
 
+	// Init DB
 	dbPool, err := database.NewDBPool(ctx, cfg.DatabaseURL)
 	if err != nil {
 		slog.Error("failed to connect to database", "error", err)
@@ -36,36 +39,47 @@ func main() {
 	}
 	defer dbPool.Close()
 
-	// Initialize Repositories
+	// Init S3 Client
+	s3Client, err := s3.NewClient(ctx, "log-monitoring-cold-storage") // Bucket name from config in a real app
+	if err != nil {
+		slog.Error("failed to create s3 client", "error", err)
+		os.Exit(1)
+	}
+
+	// Init Repositories
 	userRepo := repository.NewPostgresUserRepository(dbPool)
+	logRepo := repository.NewPostgresLogRepository(dbPool)
+	s3ChunkRepo := repository.NewPostgresS3ChunkRepository(dbPool)
 
-	// Initialize Kafka Producer
-	ingestionProducer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogsTopic)
-	defer ingestionProducer.Close()
+	// Init Kafka Producer
+	producer := kafka.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogsTopic)
+	defer producer.Close()
 
-	// Initialize Services (Use Cases)
+	// Init Services (Use Cases)
 	authService := app.NewAuthService(userRepo, cfg.JWTSecret)
-	ingestionService := app.NewIngestionService(ingestionProducer)
+	ingestionService := app.NewIngestionService(producer)
+	searchService := app.NewSearchService(logRepo, s3ChunkRepo, s3Client)
 
-	// Initialize Handlers
+	// Init Handlers
 	authHandler := handler.NewAuthHandler(authService)
 	webHandler := handler.NewWebHandler()
 	ingestHandler := handler.NewIngestHandler(ingestionService)
+	searchHandler := handler.NewSearchHandler(searchService)
 
-	// Initialize Router
-	router := api.NewRouter(authHandler, webHandler, ingestHandler, cfg.JWTSecret)
+	// Init Router
+	router := api.NewRouter(authHandler, webHandler, ingestHandler, searchHandler, cfg.JWTSecret)
 
-	// Start HTTP Server
+	// Start Server
 	srv := &http.Server{
 		Addr:    ":" + cfg.ServerPort,
 		Handler: router,
 	}
 
 	go func() {
-		slog.Info("server starting", "port", cfg.ServerPort)
+		slog.Info("starting server", "port", cfg.ServerPort)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("server failed to start", "error", err)
-			stop()
+			slog.Error("server error", "error", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -78,8 +92,5 @@ func main() {
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("server shutdown failed", "error", err)
-	} else {
-		slog.Info("server shutdown complete")
 	}
 }
-
