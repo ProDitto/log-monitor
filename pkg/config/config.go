@@ -1,6 +1,8 @@
 package config
 
 import (
+	"log"
+
 	"github.com/joho/godotenv"
 	"github.com/kelseyhightower/envconfig"
 )
@@ -11,13 +13,16 @@ type Config struct {
 	DatabaseURL   string `envconfig:"DATABASE_URL" required:"true"`
 	RedisURL      string `envconfig:"REDIS_URL" required:"true"`
 	KafkaBrokers  string `envconfig:"KAFKA_BROKERS" required:"true"`
+	JWTSecret     string `envconfig:"JWT_SECRET" required:"true"`
 }
 
 // Load reads configuration from environment variables.
 // It also loads a .env file if present.
 func Load() (*Config, error) {
-	// Load .env file if it exists, but don't error if it doesn't.
-	_ = godotenv.Load()
+	// Attempt to load .env file, but don't treat failure as a fatal error
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found, using environment variables")
+	}
 
 	var cfg Config
 	err := envconfig.Process("", &cfg)
@@ -26,4 +31,3 @@ func Load() (*Config, error) {
 	}
 	return &cfg, nil
 }
-```
